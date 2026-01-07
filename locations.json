@@ -1,0 +1,35 @@
+
+[
+  {
+    "name": "vlissingen",
+    "latitude": 51.44941,
+    "longitude": 3.57736,
+    "zoomHint": 14.0
+  },
+  {
+    "name": "brüssel stadion",
+    "latitude": 50.83474,
+    "longitude": 4.29694,
+    "zoomHint": 14.0
+  },
+  {
+    "name": "Belgien",
+    "latitude":  50.40412,
+    "longitude": 4.43816,
+    "zoomHint": 14.0
+  },
+  {
+    "name": "Strassburg",
+    "latitude": 48.57844,
+    "longitude": 7.74882,
+    "zoomHint": 14.0
+  },
+  {
+    "name": "Innsbruck",
+    "latitude": 47.27461,
+    "longitude": 11.43034,
+    "zoomHint": 12.0
+  }
+]
+
+
