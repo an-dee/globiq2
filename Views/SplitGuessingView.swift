@@ -14,27 +14,34 @@ struct SplitGuessingView: View {
     let remainingSec: Int
     let durationSec: Int
     var showsMapControls: Bool = true
-    
+
     /// Return the result (distanceKm, score) when user confirms
     var onConfirm: (CLLocationCoordinate2D) -> (distanceKm: Double, score: Int)?
     /// When the user moves on (taps Next), tell the parent to advance
     var onNext: () -> Void = {}
-    
+
+    /// Peer cue: when true, show a progress‑bar‑like top strip (“a player has guessed — 30s left”)
+    var peerCue: Bool = false
+
     // MARK: Styling
     private let cardCorner: CGFloat = 16
-    private let verticalSpacing: CGFloat = 8   // spacing between the two cards
-    private let cornerLift: CGFloat = 6        // keeps bottom rounded corners visible
-    
+    private let verticalSpacing: CGFloat = 8
+    private let cornerLift: CGFloat = 6
+
     // MARK: Guess + result
     @State private var guess: CLLocationCoordinate2D?
     @State private var showResult: Bool = false
     @State private var lastDistanceKm: Double = 0
     @State private var lastScore: Int = 0
-    
+
     // MARK: Info chip visibility + auto-hide scheduler
     @State private var showInfoChip: Bool = true
     @State private var infoChipTask: Task<Void, Never>?
-    
+
+    // Visual feedback pills
+    @State private var showGuessAccepted: Bool = false
+    @State private var showWaitingOthers: Bool = false
+
     private func scheduleInfoChipAutoHide(after seconds: Double = 2.5) {
         infoChipTask?.cancel()
         withAnimation(.easeInOut(duration: 0.25)) { showInfoChip = true }
@@ -46,13 +53,17 @@ struct SplitGuessingView: View {
 
     // MARK: Map camera & overlay state
     @State private var mapPosition: MapCameraPosition = {
-        let world = MKCoordinateRegion(
-            center: .init(latitude: 0, longitude: 0),
-            span: MKCoordinateSpan(latitudeDelta: 120, longitudeDelta: 120)
-        )
-        return .region(world)
+        let center = CLLocationCoordinate2D(latitude: 54.5260, longitude: 15.2551)
+        #if os(iOS)
+        let isPad = UIDevice.current.userInterfaceIdiom == .pad
+        let distance: CLLocationDistance = isPad ? 4_800_000 : 6_400_000
+        #else
+        let distance: CLLocationDistance = 2_600_000
+        #endif
+        let camera = MapCamera(centerCoordinate: center, distance: distance, pitch: 0)
+        return .camera(camera)
     }()
-    
+
     // MARK: Reset helper
     private func resetForNewRound() {
         guess = nil
@@ -66,12 +77,14 @@ struct SplitGuessingView: View {
             )
             return .region(world)
         }()
+        // clear pills
+        showGuessAccepted = false
+        showWaitingOthers = false
     }
 
-    // MARK: Body — NO header here (header is in SingleplayerView)
+    // MARK: Body
     var body: some View {
         GeometryReader { geo in
-            // Split the available height equally between the two cards
             let totalH = geo.size.height
             let cardH = max(0, (totalH - verticalSpacing) / 2)
 
@@ -86,10 +99,42 @@ struct SplitGuessingView: View {
                                 fallbackToSatelliteIfUnavailable: true,
                                 remainingSec: remainingSec,
                                 durationSec: durationSec,
-                                showEmbeddedTimerChip: false
+                                showEmbeddedTimerChip: false,
+                                peerCue: peerCue            // 👈 forward the cue into fullscreen HUD
                             )
                             .frame(width: g.size.width, height: g.size.height)
                             .contentShape(Rectangle())
+
+                            // Countdown overlay (top), pulses when peerCue = true
+                            VStack(spacing: 6) {
+                                // slim bar
+                                FancyCountdownBar(
+                                    remainingSec: remainingSec,
+                                    durationSec: durationSec,
+                                    height: 8,
+                                    tickEvery: 30,
+                                    pulse: peerCue
+                                )
+                                .padding(.horizontal, 12)
+                                .padding(.top, 8)
+
+                                // optional “30s” chip when clamped / peerCue visible
+                                if peerCue || remainingSec <= 30 {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "bolt.fill")
+                                            .foregroundStyle(.orange)
+                                        Text("30 seconds left")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.orange)
+                                        Spacer()
+                                    }
+                                    .padding(.horizontal, 12)
+                                }
+
+                                Spacer()
+                            }
+
+                            // Info chip (fullscreen hint)
                             .overlay(alignment: .bottom) {
                                 if showInfoChip {
                                     HStack(spacing: 8) {
@@ -146,7 +191,7 @@ struct SplitGuessingView: View {
                                         }
                                     }
                                 }
-                                .mapStyle(.standard(elevation: .realistic))  // Apple default labels
+                                .mapStyle(.standard(elevation: .realistic))
                                 .clipShape(RoundedRectangle(cornerRadius: cardCorner, style: .continuous))
                                 .mapControls {
                                     if showsMapControls {
@@ -182,6 +227,11 @@ struct SplitGuessingView: View {
                                                 withAnimation(.spring(response: 0.35, dampingFraction: 0.88)) {
                                                     showResult = true
                                                 }
+                                                // Visual feedback: “Guess submitted”
+                                                showGuessAccepted = true
+                                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                                                    showGuessAccepted = false
+                                                }
                                             } label: {
                                                 Label("Confirm", systemImage: "checkmark.circle.fill")
                                                     .font(.headline)
@@ -198,7 +248,6 @@ struct SplitGuessingView: View {
                             }
                         }
                     }
-                    // Lift slightly so bottom rounded corners remain visible
                     .frame(height: max(0, cardH - cornerLift))
                     .shadow(color: .black.opacity(0.08), radius: 18, y: 10)
                 }
@@ -207,11 +256,33 @@ struct SplitGuessingView: View {
                 // ---------- Non-blocking result banner ----------
                 if showResult {
                     ResultBannerView(distanceKm: lastDistanceKm, score: lastScore) {
+                        // “Waiting for others…” pill after my Next tap
+                        showWaitingOthers = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 20) {
+                            showWaitingOthers = false
+                        }
                         resetForNewRound()
                         onNext()
                     }
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                     .zIndex(10)
+                }
+
+                // ---------- Visual feedback pills ----------
+                VStack {
+                    if showGuessAccepted {
+                        GuessAcceptedToast()
+                            .padding(.top, 80)   // below your TopLogoBar
+                            .transition(.opacity)
+                            .zIndex(1000)
+                    }
+                    if showWaitingOthers {
+                        WaitingOthersToast()
+                            .padding(.top, 80)
+                            .transition(.opacity)
+                            .zIndex(1000)
+                    }
+                    Spacer()
                 }
             }
         }
@@ -227,5 +298,36 @@ struct SplitGuessingView: View {
             resetForNewRound()
             scheduleInfoChipAutoHide()
         }
+    }
+}
+
+// MARK: - Small overlays (pills / strip)
+private struct GuessAcceptedToast: View {
+    @State private var anim = false
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+            Text("Guess submitted").font(.footnote.weight(.semibold))
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .background(Capsule().fill(.thinMaterial))
+        .overlay(Capsule().stroke(.white.opacity(0.18)))
+        .opacity(anim ? 1 : 0)
+        .onAppear { withAnimation(.easeOut(duration: 0.2)) { anim = true } }
+    }
+}
+
+private struct WaitingOthersToast: View {
+    @State private var anim = false
+    var body: some View {
+        HStack(spacing: 8) {
+            ProgressView().controlSize(.small)
+            Text("Waiting for others…").font(.footnote.weight(.semibold))
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .background(Capsule().fill(.thinMaterial))
+        .overlay(Capsule().stroke(.white.opacity(0.18)))
+        .opacity(anim ? 1 : 0)
+        .onAppear { withAnimation(.easeOut(duration: 0.2)) { anim = true } }
     }
 }

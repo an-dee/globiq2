@@ -13,6 +13,7 @@ import SwiftUI
 struct GlobiqApp: App {
     init() {
         print("GlobiqApp launched")
+        GameCenterAuthPresenter.signIn()
     }
     var body: some Scene {
         WindowGroup {

@@ -6,6 +6,7 @@
 import SwiftUI
 import MapKit
 import UIKit
+import GameKit
 
 // Notification used to push timer ticks from SwiftUI to the fullscreen overlay
 extension Notification.Name {
@@ -15,9 +16,10 @@ extension Notification.Name {
 /// Embeds MKLookAroundViewController and shows:
 /// - Preview (embedded): optional time chip (disabled by default to avoid duplicates).
 /// - Fullscreen: time chip (top-left) + centered FancyCountdownBar under it (60% width).
+/// - Multiplayer cue: thin orange strip + pulse on the bar when peer submits (time clamps to 30s).
 ///
-/// The overlay is kept in sync via NotificationCenter and seeded with last-known values
-/// to avoid flashing "00:00" on presentation. Apple’s badge is kept top-right.
+/// The overlay is kept in sync via SwiftUI updates and seeded with last-known values
+/// to avoid flashing "00:00" on presentation. Apple's badge is kept top-right.
 struct LookAroundViewRepresentable: UIViewControllerRepresentable {
     let location: Location
     var fallbackToSatelliteIfUnavailable: Bool = true
@@ -30,6 +32,10 @@ struct LookAroundViewRepresentable: UIViewControllerRepresentable {
     /// Keep this false because your SwiftUI HUD already shows a timer in preview.
     var showEmbeddedTimerChip: Bool = false
 
+    /// Multiplayer cue: when true, pulse the countdown bar and show a thin top strip ("peer guessed — 30s left").
+    /// Singleplayer callers can ignore this (defaults to false).
+    var peerCue: Bool = false
+
     func makeCoordinator() -> Coordinator {
         Coordinator(location: location,
                     fallback: fallbackToSatelliteIfUnavailable,
@@ -38,7 +44,7 @@ struct LookAroundViewRepresentable: UIViewControllerRepresentable {
 
     func makeUIViewController(context: Context) -> LookAroundContainerViewController {
         let vc = LookAroundContainerViewController()
-        vc.view.backgroundColor = .clear                       // ✅ transparent container
+        vc.view.backgroundColor = .clear
         context.coordinator.attach(to: vc)
         context.coordinator.loadSceneAsync()
 
@@ -46,6 +52,7 @@ struct LookAroundViewRepresentable: UIViewControllerRepresentable {
         vc.setEmbeddedTimerVisibility(showEmbeddedTimerChip)
         vc.updateEmbeddedTimer(seconds: remainingSec)
         vc.setLastKnownTimer(seconds: remainingSec, duration: durationSec)
+        vc.setPeerCueVisible(peerCue) // seed peer cue state
 
         return vc
     }
@@ -54,8 +61,9 @@ struct LookAroundViewRepresentable: UIViewControllerRepresentable {
         // Keep preview visibility and timer synced
         uiViewController.setEmbeddedTimerVisibility(showEmbeddedTimerChip)
         uiViewController.updateEmbeddedTimer(seconds: remainingSec)
-        uiViewController.updateFullscreenOverlay(seconds: remainingSec, durationSec: durationSec)
+        uiViewController.updateFullscreenOverlay(seconds: remainingSec, durationSec: durationSec, peerCue: peerCue)
         uiViewController.setLastKnownTimer(seconds: remainingSec, duration: durationSec)
+        uiViewController.setPeerCueVisible(peerCue)
 
         context.coordinator.remainingSec = remainingSec
     }
@@ -126,16 +134,21 @@ struct LookAroundViewRepresentable: UIViewControllerRepresentable {
 final class LookAroundContainerViewController: UIViewController, MKLookAroundViewControllerDelegate {
     private var childLookAroundVC: MKLookAroundViewController?
     private var satelliteMapView: MKMapView?
+    private var prevAccessPointActive: Bool = GKAccessPoint.shared.isActive
 
     // Preview chip (optional)
     private var embeddedChipVisible: Bool = false
     private var embeddedChip: UIVisualEffectView?
     private var embeddedLabel: UILabel?
 
-    // Fullscreen overlay (lives in vc.view.window): chip + FancyCountdownBar
+    // Fullscreen overlay (lives in window): chip + FancyCountdownBar + peer cue strip
     private var fullscreenWindowContainer: UIView?
     private var fullscreenWindowLabel: UILabel?
     private var fullscreenBarHost: UIHostingController<FancyCountdownBar>?
+
+    // Peer cue (thin strip)
+    private var peerCueVisible: Bool = false
+    private var peerCueHost: UIHostingController<PeerCueStripView>?
 
     private var overlayObserver: NSObjectProtocol?
 
@@ -158,14 +171,13 @@ final class LookAroundContainerViewController: UIViewController, MKLookAroundVie
             self.lastDurationSec = d
 
             self.updateEmbeddedTimer(seconds: s)
-            self.updateFullscreenOverlay(seconds: s, durationSec: d)
+            self.updateFullscreenOverlay(seconds: s, durationSec: d, peerCue: self.peerCueVisible)
         }
     }
 
-
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        // ❌ REMOVE this line – it kills the overlay during the fullscreen transition
+        // DO NOT remove overlay here; it breaks mid-transition visuals
         // removeFullscreenOverlay()
     }
 
@@ -190,24 +202,40 @@ final class LookAroundContainerViewController: UIViewController, MKLookAroundVie
         embeddedLabel?.text = formatMMSS(seconds)
     }
 
-    /// Update fullscreen chip and FancyCountdownBar.
-    func updateFullscreenOverlay(seconds: Int, durationSec: Int) {
+    func setLastKnownTimer(seconds: Int, duration: Int) {
+        lastRemainingSec = seconds
+        lastDurationSec = duration
+    }
+
+    func setPeerCueVisible(_ visible: Bool) {
+        peerCueVisible = visible
+        // If overlay is installed, ensure the peer strip matches visibility
+        if let win = view.window {
+            updatePeerCueStrip(in: win, visible: visible)
+        }
+    }
+
+    /// Update fullscreen chip and FancyCountdownBar + peer cue strip.
+    func updateFullscreenOverlay(seconds: Int, durationSec: Int, peerCue: Bool) {
         fullscreenWindowLabel?.text = formatMMSS(seconds)
+
         if let host = fullscreenBarHost {
+            // If you haven't added 'pulse:' in FancyCountdownBar yet, remove the 'pulse' parameter below.
             host.rootView = FancyCountdownBar(
                 remainingSec: seconds,
                 durationSec: durationSec,
                 height: 12,
-                tickEvery: 15
+                tickEvery: 15,
+                pulse: peerCue
             )
         }
+
         lastRemainingSec = seconds
         lastDurationSec = durationSec
-    }
 
-    func setLastKnownTimer(seconds: Int, duration: Int) {
-        lastRemainingSec = seconds
-        lastDurationSec = duration
+        if let win = view.window {
+            updatePeerCueStrip(in: win, visible: peerCue)
+        }
     }
 
     // MARK: Content switching
@@ -234,7 +262,7 @@ final class LookAroundContainerViewController: UIViewController, MKLookAroundVie
         lookVC.didMove(toParent: self)
         childLookAroundVC = lookVC
 
-        // ✅ transparent backgrounds; no footer blur/mask
+        // transparent
         view.backgroundColor = .clear
         lookVC.view.backgroundColor = .clear
 
@@ -242,7 +270,7 @@ final class LookAroundContainerViewController: UIViewController, MKLookAroundVie
         hideUIKitLabels(in: lookVC.view)
     }
 
-    func showSatelliteMap(center: CLLocationCoordinate2D, zoomHint: Double) {
+    func showSatelliteMap(center: CLLocationCoordinate2D, zoomHint: Double?) {
         removeChildren()
 
         let mapView = MKMapView(frame: .zero)
@@ -255,7 +283,7 @@ final class LookAroundContainerViewController: UIViewController, MKLookAroundVie
         mapView.isZoomEnabled = true; mapView.isScrollEnabled = true
         mapView.isRotateEnabled = true; mapView.isPitchEnabled = true
 
-        let distance = max(50, 1500 * pow(2.0, 14.0 - zoomHint))
+        let distance = max(50, 1500 * pow(2.0, 14.0 - (zoomHint ?? 8.0)))
         let camera = MKMapCamera()
         camera.centerCoordinate = center
         camera.centerCoordinateDistance = distance
@@ -271,7 +299,7 @@ final class LookAroundContainerViewController: UIViewController, MKLookAroundVie
         ])
         satelliteMapView = mapView
 
-        // ✅ transparent backgrounds; no footer blur/mask
+        // transparent
         view.backgroundColor = .clear
         mapView.backgroundColor = .clear
 
@@ -345,7 +373,7 @@ final class LookAroundContainerViewController: UIViewController, MKLookAroundVie
         embeddedLabel = lbl
     }
 
-    // MARK: Fullscreen overlay (chip + centered FancyCountdownBar @ 60% width)
+    // MARK: Fullscreen overlay (chip + centered FancyCountdownBar @ 60% width + peer cue strip)
 
     private func installFullscreenOverlay(in window: UIWindow) {
         if fullscreenWindowContainer?.superview === window { return }
@@ -375,13 +403,21 @@ final class LookAroundContainerViewController: UIViewController, MKLookAroundVie
             remainingSec: lastRemainingSec,
             durationSec: lastDurationSec,
             height: 12,
-            tickEvery: 15
+            tickEvery: 15,
+            pulse: peerCueVisible   // pulse when peer cue requested
         ))
         barHost.view.backgroundColor = .clear
         barHost.view.translatesAutoresizingMaskIntoConstraints = false
 
+        // Peer cue strip (SwiftUI), initially hidden
+        let stripHost = UIHostingController(rootView: PeerCueStripView())
+        stripHost.view.backgroundColor = .clear
+        stripHost.view.translatesAutoresizingMaskIntoConstraints = false
+        stripHost.view.isHidden = !peerCueVisible
+
         container.addSubview(fx)
         container.addSubview(barHost.view)
+        container.addSubview(stripHost.view)
         window.addSubview(container)
 
         let guide = window.safeAreaLayoutGuide
@@ -403,7 +439,13 @@ final class LookAroundContainerViewController: UIViewController, MKLookAroundVie
             barHost.view.topAnchor.constraint(equalTo: fx.bottomAnchor, constant: 6),
             barHost.view.centerXAnchor.constraint(equalTo: container.centerXAnchor),
             barHost.view.widthAnchor.constraint(equalTo: container.widthAnchor, multiplier: 0.6),
-            barHost.view.heightAnchor.constraint(equalToConstant: 22)
+            barHost.view.heightAnchor.constraint(equalToConstant: 22),
+
+            // Peer cue strip pinned to very top (below safe top)
+            stripHost.view.topAnchor.constraint(equalTo: container.topAnchor),
+            stripHost.view.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            stripHost.view.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            stripHost.view.heightAnchor.constraint(equalToConstant: 6)
         ])
 
         window.bringSubviewToFront(container)
@@ -412,9 +454,12 @@ final class LookAroundContainerViewController: UIViewController, MKLookAroundVie
         fullscreenWindowContainer = container
         fullscreenWindowLabel = lbl
         fullscreenBarHost = barHost
+        peerCueHost = stripHost
     }
 
     private func removeFullscreenOverlay() {
+        peerCueHost?.view.removeFromSuperview()
+        peerCueHost = nil
         fullscreenBarHost?.view.removeFromSuperview()
         fullscreenBarHost = nil
         fullscreenWindowLabel = nil
@@ -425,6 +470,11 @@ final class LookAroundContainerViewController: UIViewController, MKLookAroundVie
     // MARK: Delegate hooks (install seeded overlay)
 
     func lookAroundViewControllerWillPresentFullScreen(_ vc: MKLookAroundViewController) {
+        
+        // Hide GC access‑point while fullscreen is active
+        prevAccessPointActive = GKAccessPoint.shared.isActive
+        GKAccessPoint.shared.isActive = false
+
         if let win = vc.view.window {
             installFullscreenOverlay(in: win)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
@@ -443,7 +493,28 @@ final class LookAroundContainerViewController: UIViewController, MKLookAroundVie
     }
 
     func lookAroundViewControllerDidDismissFullScreen(_ vc: MKLookAroundViewController) {
+        GKAccessPoint.shared.isActive = prevAccessPointActive
         removeFullscreenOverlay()
+    }
+
+    // MARK: Peer cue visibility toggling
+
+    private func updatePeerCueStrip(in window: UIWindow, visible: Bool) {
+        peerCueVisible = visible
+        // Ensure overlay exists
+        installFullscreenOverlay(in: window)
+        // Toggle strip visibility
+        peerCueHost?.view.isHidden = !visible
+        // Also pulse the bar host once when becoming visible
+        if let barHost = fullscreenBarHost {
+            barHost.rootView = FancyCountdownBar(
+                remainingSec: lastRemainingSec,
+                durationSec: lastDurationSec,
+                height: 12,
+                tickEvery: 15,
+                pulse: visible
+            )
+        }
     }
 
     // MARK: Utilities
@@ -464,5 +535,34 @@ final class LookAroundContainerViewController: UIViewController, MKLookAroundVie
     private func formatMMSS(_ seconds: Int) -> String {
         let s = max(0, seconds)
         return String(format: "%02d:%02d", s/60, s%60)
+    }
+}
+
+
+// MARK: - SwiftUI peer cue strip (thin, progress-bar-like)
+private struct PeerCueStripView: View {
+    @State private var anim = false
+    var body: some View {
+        ZStack(alignment: .leading) {
+            Rectangle().fill(Color.orange.opacity(0.15))
+            Rectangle()
+                .fill(Color.orange)
+                .frame(width: anim ? 240 : 40)
+                .animation(.easeOut(duration: 0.9), value: anim)
+        }
+        .frame(height: 6)
+        .background(.thinMaterial)
+        .overlay(
+            HStack(spacing: 6) {
+                Image(systemName: "bolt.fill").foregroundStyle(.orange)
+                Text("A player has guessed — 30 seconds left")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.orange)
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+        )
+        .onAppear { anim = true }
+        .allowsHitTesting(false)
     }
 }

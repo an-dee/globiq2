@@ -10,7 +10,7 @@ import SwiftUI
 
 /// Shared result sheet used by Singleplayer and Multiplayer.
 /// Shows distance, score, and a button to continue/finish.
-public struct RoundResultSheet: View {
+public struct RoundResultSheet__deprecated: View {
     public let distanceKm: Double
     public let score: Int
     public let currentIndex: Int

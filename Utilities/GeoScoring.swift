@@ -23,19 +23,19 @@ enum GeoScoring {
     }
 
     /// Scoring rule:
-    /// - 3000 base points
+    /// - 500 base points
     /// - Deduct 1 point per full kilometer (floor(distanceKm))
     /// - No time bonus
     /// - Clamped to a minimum of 0
+
     static func scoreForDistance(distanceKm: Double, durationLeft: Int, maxDuration: Int) -> Int {
-        // Parameters kept for signature compatibility; time doesn't affect scoring.
         _ = durationLeft
         _ = maxDuration
-
-        let basePoints = 3000
-        
-        let raw = Int((Double(basePoints) - distanceKm).rounded(.down))
-
-        return max(0, raw)
+        // Forward to the unified service (defaults now use 500 max, 1/km):
+        // We synthesize a fake guess <-> target pair on the same meridian.
+        let service = ScoringService()
+        let a = CLLocationCoordinate2D(latitude: 0, longitude: 0)
+        let b = CLLocationCoordinate2D(latitude: min(89.0, distanceKm / 111.0), longitude: 0)
+        return service.score(from: a, to: b).final
     }
 }

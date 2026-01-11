@@ -87,6 +87,7 @@ struct MapViewRepresentable: UIViewRepresentable {
             let distance = cameraDistance(for: location.zoomHint)
             
             // Use MKMapCamera for a modern camera feel.
+            print ("-----> applying camera: center \(center), distance \(distance)m")
             let camera = MKMapCamera()
             camera.centerCoordinate = center
             camera.centerCoordinateDistance = distance

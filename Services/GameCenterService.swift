@@ -1,111 +1,144 @@
+
 //
 //  GameCenterService.swift
 //  globiq
 //
-//  Created by Andreas Lidzba on 03.01.26.
-//
 
-
-
-import Foundation
+@preconcurrency import Foundation
 import Combine
-import GameKit
+@preconcurrency import GameKit      // Treat GameKit callbacks conservatively for Swift 6 concurrency
 import UIKit
 
 /// Centralized Game Center handling: authentication, access point, and matchmaker presentation.
-final class GameCenterService: NSObject, ObservableObject {
+@MainActor
+final class GameCenterService: NSObject, ObservableObject,  GKLocalPlayerListener {
+
     static let shared = GameCenterService()
-    
+
+    // Published UI state
     @Published var isAuthenticated: Bool = GKLocalPlayer.local.isAuthenticated
-    @Published var localPlayerDisplayName: String = GKLocalPlayer.local.isAuthenticated ? GKLocalPlayer.local.displayName : "Guest"
-    
+    @Published var localPlayerDisplayName: String = GKLocalPlayer.local.isAuthenticated
+        ? GKLocalPlayer.local.displayName
+        : "Guest"
+
+    private var authChangeToken: NSObjectProtocol?
+
     private override init() {
         super.init()
-        // Keep GC access point visible for convenience (top-leading looks good with our HUD)
+
+        // Keep GC access point visible globally (your views can hide/restore where needed)
         GKAccessPoint.shared.isActive = true
         GKAccessPoint.shared.location = .topLeading
+
+        // ⚠️ Do NOT capture `self` inside potentially-concurrent closures.
+        // Hop to the MainActor and reference the singleton to mutate @Published state.
+        GKLocalPlayer.local.authenticateHandler = { _, _ in
+            Task { @MainActor in
+                GameCenterService.shared.refreshLocalPlayerState()
+            }
+        }
+
+        // Same rule for NotificationCenter callbacks
+        authChangeToken = NotificationCenter.default.addObserver(
+            forName: NSNotification.Name.GKPlayerAuthenticationDidChangeNotificationName,
+            object: nil,
+            queue: .main
+        ) { _ in
+            Task { @MainActor in
+                GameCenterService.shared.refreshLocalPlayerState()
+            }
+        }
+
+        // ✅ Register listener early so automatch/invite plumbing is ready
+        GKLocalPlayer.local.register(self)
     }
+
     
-    // MARK: - Authentication
-    
-    /// Ensures the local player is authenticated. Presents GC sign-in if needed.
-    func ensureAuthenticated(presenting presenter: UIViewController) async {
-        // Apple’s pattern: set authenticateHandler; present vc if provided
-        GKLocalPlayer.local.authenticateHandler = { [weak self] viewController, error in
-            if let vc = viewController {
-                presenter.present(vc, animated: true, completion: nil)
-            } else {
-                // Authentication finished or no UI needed
-                self?.isAuthenticated = GKLocalPlayer.local.isAuthenticated
-                self?.localPlayerDisplayName = GKLocalPlayer.local.isAuthenticated ? GKLocalPlayer.local.displayName : "Guest"
-                if let error {
-                    #if DEBUG
-                    print("Game Center auth error:", error)
-                    #endif
+
+    deinit {
+        if let authChangeToken {
+            NotificationCenter.default.removeObserver(authChangeToken)
+        }
+        GKLocalPlayer.local.unregisterListener(self)
+    }
+
+    // MARK: - Public API
+
+    /// Ensures the local player is authenticated. Presents Apple's GC sign-in UI if needed.
+    /// - Parameter presenter: A visible UIViewController to present Apple's sign-in controller.
+    func ensureAuthenticated(presenting presenter: UIViewController) async throws {
+        // Fast path
+        if GKLocalPlayer.local.isAuthenticated {
+            refreshLocalPlayerState()
+            return
+        }
+
+        // Avoid capturing `self`; use MainActor + singleton and present UI from `presenter`.
+        GKLocalPlayer.local.authenticateHandler = { vc, _ in
+            Task { @MainActor in
+                GameCenterService.shared.refreshLocalPlayerState()
+                if let vc, presenter.presentedViewController == nil {
+                    presenter.present(vc, animated: true)
+                }
+            }
+        }
+
+        // Wait until GKLocalPlayer becomes authenticated (with a small timeout).
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            // ✅ Declare a mutable token first so closures can safely reference & clear it.
+            var token: NSObjectProtocol?
+
+            token = NotificationCenter.default.addObserver(
+                forName: NSNotification.Name.GKPlayerAuthenticationDidChangeNotificationName,
+                object: nil,
+                queue: .main
+            ) { _ in
+                Task { @MainActor in
+                    if GKLocalPlayer.local.isAuthenticated {
+                        if let t = token { NotificationCenter.default.removeObserver(t) }
+                        token = nil
+                        continuation.resume()
+                    }
+                }
+            }
+
+            // Optional timeout guard (e.g., 20s)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 20) {
+                Task { @MainActor in
+                    if !GKLocalPlayer.local.isAuthenticated {
+                        if let t = token { NotificationCenter.default.removeObserver(t) }
+                        token = nil
+                        continuation.resume(throwing: NSError(
+                            domain: "globiq.gamecenter",
+                            code: 1,
+                            userInfo: [NSLocalizedDescriptionKey: "Game Center sign‑in timed out."]
+                        ))
+                    }
                 }
             }
         }
     }
-    
-    // MARK: - Matchmaker (2–4 players)
-    
-    /// Presents the matchmaker view controller. Returns a GKMatch when created.
-    func presentMatchmaker(presenting presenter: UIViewController, minPlayers: Int = 2, maxPlayers: Int = 4) async throws -> GKMatch {
-        guard GKLocalPlayer.local.isAuthenticated else {
-            throw NSError(domain: "GC", code: 1, userInfo: [NSLocalizedDescriptionKey: "Player not authenticated."])
-        }
-        
-        let req = GKMatchRequest()
-        req.minPlayers = minPlayers
-        req.maxPlayers = maxPlayers
-        
-        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<GKMatch, Error>) in
-            let mmvc = GKMatchmakerViewController(matchRequest: req)!
-            let delegate = MatchmakerDelegateBridge(presenter: presenter, continuation: continuation)
-            mmvc.matchmakerDelegate = delegate
-            
-            // Retain delegate during presentation
-            objc_setAssociatedObject(mmvc, &AssocKeys.delegateKey, delegate, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
-            
-            presenter.present(mmvc, animated: true, completion: nil)
-        }
+
+    // MARK: - Private
+
+    private func refreshLocalPlayerState() {
+        isAuthenticated = GKLocalPlayer.local.isAuthenticated
+        localPlayerDisplayName = isAuthenticated ? GKLocalPlayer.local.displayName : "Guest"
+    }
+
+    // MARK: - GKLocalPlayerListener (minimal, no‑op invite handling)
+    func player(_ player: GKPlayer, didAccept invite: GKInvite) {
+        // Not using invites; you can ignore or log
+        #if DEBUG
+        print("[GC] didAccept invite from:", player.displayName)
+        #endif
+    }
+
+    func player(_ player: GKPlayer, didRequestMatchWithRecipients recipientPlayers: [GKPlayer]) {
+        // Not using programmatic invites; ignore or log
+        #if DEBUG
+        print("[GC] didRequestMatchWithRecipients:", recipientPlayers.map(\.displayName))
+        #endif
     }
 }
 
-// MARK: - Internal helpers
-
-// MARK: - Internal helpers
-private struct AssocKeys {
-    // Use a trivial byte as the associated-object key to avoid UnsafeRawPointer warnings
-    static var delegateKey: UInt8 = 0
-}
-
-
-private final class MatchmakerDelegateBridge: NSObject, GKMatchmakerViewControllerDelegate {
-    private weak var presenter: UIViewController?
-    private let continuation: CheckedContinuation<GKMatch, Error>
-    
-    init(presenter: UIViewController, continuation: CheckedContinuation<GKMatch, Error>) {
-        self.presenter = presenter
-        self.continuation = continuation
-        super.init()
-    }
-    
-    func matchmakerViewControllerWasCancelled(_ viewController: GKMatchmakerViewController) {
-        presenter?.dismiss(animated: true) {
-            self.continuation.resume(throwing: NSError(domain: "GC", code: 2, userInfo: [NSLocalizedDescriptionKey: "Matchmaker cancelled."]))
-        }
-    }
-    
-    func matchmakerViewController(_ viewController: GKMatchmakerViewController, didFailWithError error: Error) {
-        presenter?.dismiss(animated: true) {
-            self.continuation.resume(throwing: error)
-        }
-    }
-    
-    func matchmakerViewController(_ viewController: GKMatchmakerViewController, didFind match: GKMatch) {
-        presenter?.dismiss(animated: true) {
-            self.continuation.resume(returning: match)
-        }
-    }
-}

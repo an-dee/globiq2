@@ -16,10 +16,29 @@ struct Round: Hashable, Codable {
 
 @MainActor
 final class SingleplayerViewModel: ObservableObject {
+
+    struct RoundStat: Hashable, Codable {
+        let score: Int
+        let distanceKm: Double
+    }
+
+    // Store the data needed to show the post-round result sheet
+    struct RoundResult {
+        let distanceKm: Double
+        let score: Int
+        let target: Location
+        let guess: CLLocationCoordinate2D
+    }
+
+    // Published state to drive the result sheet
+    @Published var lastResult: RoundResult? = nil
+    @Published var showResultSheet: Bool = false
+
     // MARK: Published game state
     @Published var rounds: [Round] = []
     @Published var currentIndex: Int = 0
     @Published var totalScore: Int = 0
+    @Published var roundStats: [Int: RoundStat] = [:]
 
     @Published var remainingSec: Int = 0
     @Published var matchFinished: Bool = false
@@ -37,6 +56,7 @@ final class SingleplayerViewModel: ObservableObject {
     // MARK: Config
     var roundDurationSec: Int = 120
     private let totalRounds: Int = 5
+    private let scoring = ScoringService()   // defaults to your 1000 max, 1 point/km
 
     // MARK: Timer
     private var timerTask: Task<Void, Never>?
@@ -50,26 +70,80 @@ final class SingleplayerViewModel: ObservableObject {
         return rounds[currentIndex]
     }
 
+    @MainActor
+    func continueAfterResult() {
+        showResultSheet = false
+        nextRoundOrFinish()
+    }
+
+    struct SummaryMetrics {
+        let totalScore: Int
+        let averageScore: Int
+        let bestScore: Int
+        let worstScore: Int
+        let averageDistanceKm: Double
+        let closestDistanceKm: Double
+        let farthestDistanceKm: Double
+        let roundsPlayed: Int
+    }
+
+    var summaryMetrics: SummaryMetrics {
+        let n = rounds.count
+        let scores = roundStats.values.map { $0.score }
+        let dists  = roundStats.values.map { $0.distanceKm }
+
+        let best  = scores.max() ?? 0
+        let worst = scores.min() ?? 0
+        let avgScore = n > 0 ? Int((Double(totalScore) / Double(n)).rounded()) : 0
+
+        let avgDist = dists.isEmpty ? 0 : (dists.reduce(0, +) / Double(dists.count))
+        let minDist = dists.min() ?? 0
+        let maxDist = dists.max() ?? 0
+
+        return SummaryMetrics(
+            totalScore: totalScore,
+            averageScore: avgScore,
+            bestScore: best,
+            worstScore: worst,
+            averageDistanceKm: avgDist,
+            closestDistanceKm: minDist,
+            farthestDistanceKm: maxDist,
+            roundsPlayed: n
+        )
+    }
+
     // MARK: - Lifecycle
     @MainActor deinit {
         pauseTimer()
     }
 
     /// Starts a new singleplayer match:
-    /// - Loads locations from bundle
+    /// - Loads locations from bundle (via LocationService)
     /// - Builds unique rounds (no repeats)
     /// - Resets state, sets currentLocation, and starts the timer
     @MainActor
     func startMatch() {
+        // reset state
         matchFinished = false
         totalScore = 0
         currentIndex = 0
         loadErrorMessage = nil
         guessedCoordinate = nil
+        roundStats = [:]
 
         seed = UInt64(Date().timeIntervalSince1970)
 
-        let allLocations = loadLocations()
+        // ✅ Reuse LocationService — remove your local loadLocations()
+        let allLocations: [Location]
+        do {
+            allLocations = try LocationService.shared.loadLocations()
+        } catch {
+            rounds = []
+            currentLocation = nil
+            loadErrorMessage = "Failed to load locations: \(error.localizedDescription)"
+            return
+        }
+
         guard !allLocations.isEmpty else {
             rounds = []
             currentLocation = nil
@@ -77,7 +151,7 @@ final class SingleplayerViewModel: ObservableObject {
             return
         }
 
-        // Deterministically shuffle and pick up to `totalRounds`.
+        // ✅ Reuse your global SeededRandomNumberGenerator (from LocationDeck.swift)
         var rng = SeededRandomNumberGenerator(seed: seed)
         let shuffled = allLocations.shuffled(using: &rng)
         let count = min(totalRounds, shuffled.count)
@@ -99,14 +173,31 @@ final class SingleplayerViewModel: ObservableObject {
         timerTask = nil
     }
 
+    // 🔸 Central notifier for fullscreen overlays (Look Around, etc.)
+    private func postOverlayUpdate() {
+        NotificationCenter.default.post(
+            name: .globiqOverlayTimerUpdate,
+            object: nil,
+            userInfo: ["remainingSec": remainingSec, "durationSec": roundDurationSec]
+        )
+    }
+
     @MainActor
     private func startRoundTimer() {
         timerTask?.cancel()
         timerTask = Task { [weak self] in
             guard let self else { return }
+
+            // Seed the overlay immediately to avoid "00:00" flash
+            await MainActor.run { self.postOverlayUpdate() }
+
             while !Task.isCancelled, self.remainingSec > 0 {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
-                await MainActor.run { self.remainingSec -= 1 }
+                await MainActor.run {
+                    self.remainingSec -= 1
+                    // 🔸 Emit every tick from the model (keeps fullscreen in sync)
+                    self.postOverlayUpdate()
+                }
             }
         }
     }
@@ -116,19 +207,32 @@ final class SingleplayerViewModel: ObservableObject {
     @MainActor
     @discardableResult
     func confirmGuess(_ guess: CLLocationCoordinate2D) -> (distanceKm: Double, score: Int)? {
-        guard let target = currentRound?.target.coordinate else { return nil }
+        guard let targetLoc = currentRound?.target,
+              let targetCoord = currentRound?.target.coordinate
+        else { return nil }
 
-        // Persist the guess so the view can draw a pin/line for the result step.
+        // Persist guess for overlays and stop timer
         guessedCoordinate = guess
-
         pauseTimer()
 
-        let distanceKm = GeoScoring.haversineDistanceKm(from: guess, to: target)
-        let score = GeoScoring.scoreForDistance(distanceKm: distanceKm,
-                                                durationLeft: remainingSec,
-                                                maxDuration: roundDurationSec)
-        totalScore += max(0, score)
-        return (distanceKm, score)
+        // Unified scoring service
+        let breakdown = scoring.score(from: guess, to: targetCoord)
+        let finalScore = max(0, breakdown.final)
+
+        // Update totals
+        totalScore += finalScore
+
+        // Per-round stats (for end summary)
+        roundStats[currentIndex] = RoundStat(score: finalScore, distanceKm: breakdown.distanceKm)
+
+        // Show the result sheet (do NOT advance yet)
+        lastResult = RoundResult(distanceKm: breakdown.distanceKm,
+                                 score: finalScore,
+                                 target: targetLoc,
+                                 guess: guess)
+        showResultSheet = true
+
+        return (breakdown.distanceKm, finalScore)
     }
 
     /// Advance to next round or finish the match.
@@ -169,47 +273,8 @@ final class SingleplayerViewModel: ObservableObject {
 
         if restartTimer {
             remainingSec = roundDurationSec
+            postOverlayUpdate()   // seed overlay before starting
             startRoundTimer()
-        }
-    }
-
-    // MARK: - Loading locations (from bundle)
-    @MainActor
-    private func loadLocations() -> [Location] {
-        let bundle = Bundle.main
-        // Prefer Data/locations.json, then fallback to root
-        let candidates: [URL?] = [
-            bundle.url(forResource: "locations", withExtension: "json", subdirectory: "Data"),
-            bundle.url(forResource: "locations", withExtension: "json")
-        ]
-
-        guard let url = candidates.compactMap({ $0 }).first else {
-            loadErrorMessage = "Could not find locations.json in bundle."
-            return []
-        }
-
-        do {
-            let data = try Data(contentsOf: url)
-            let decoded = try JSONDecoder().decode([Location].self, from: data)
-            return decoded
-        } catch {
-            loadErrorMessage = "Failed to load locations: \(error.localizedDescription)"
-            return []
-        }
-    }
-
-    // MARK: - Small deterministic RNG for shuffles
-    struct SeededRandomNumberGenerator: RandomNumberGenerator {
-        private var state: UInt64
-        init(seed: UInt64) { self.state = seed &+ 0x9E3779B97F4A7C15 }
-        mutating func next() -> UInt64 {
-            var z = state
-            z &+= 0x9E3779B97F4A7C15
-            z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
-            z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
-            z ^= (z >> 31)
-            state = z
-            return z
         }
     }
 }

@@ -14,12 +14,12 @@ import CoreLocation
 /// Modifiable scoring parameters (so you can tune the feel later).
 public struct ScoringRules: Sendable {
     /// Maximum points achievable per round.
-    public var maxPoints: Int = 4000
+    public var maxPoints: Int = 1000
     /// Points deducted per kilometer from the target.
     public var deductionPerKm: Double = 1.0
     /// Mean Earth radius in kilometers for Haversine.
     public var earthRadiusKm: Double = 6371.0
-    public init(maxPoints: Int = 4000, deductionPerKm: Double = 1.0, earthRadiusKm: Double = 6371.0) {
+    public init(maxPoints: Int = 1000, deductionPerKm: Double = 1.0, earthRadiusKm: Double = 6371.0) {
         self.maxPoints = maxPoints
         self.deductionPerKm = deductionPerKm
         self.earthRadiusKm = earthRadiusKm

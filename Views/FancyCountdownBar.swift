@@ -14,9 +14,12 @@ struct FancyCountdownBar: View {
     let durationSec: Int
     var height: CGFloat = 12
     var tickEvery: Int = 15       // set to 30 for fewer ticks
-    
+
+    /// When true, the bar glows briefly (e.g., when a peer submits and time clamps to 30s).
+    var pulse: Bool = false
+
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    
+
     private var fraction: CGFloat {
         guard durationSec > 0 else { return 0 }
         return max(0, min(1, CGFloat(remainingSec) / CGFloat(durationSec)))
@@ -25,24 +28,23 @@ struct FancyCountdownBar: View {
         let s = max(0, remainingSec)
         return String(format: "%02d:%02d", s/60, s%60)
     }
-    
-    
+
     var body: some View {
         GeometryReader { geo in
             let w = geo.size.width
             let h = max(6, height)
             let fillW = max(0, w * fraction)
-            
+
             ZStack(alignment: .leading) {
                 // --- Track -------------------------------------------------------------
                 RoundedRectangle(cornerRadius: h/2, style: .continuous)
                     .fill(Color.secondary.opacity(0.15))
                     .overlay(
                         TicksView(total: durationSec, step: tickEvery)
-                            .stroke(.secondary.opacity(0.25), lineWidth: 0.5)
+                            .stroke(Color.secondary.opacity(0.25), lineWidth: 0.5)
                             .clipShape(RoundedRectangle(cornerRadius: h/2, style: .continuous))
                     )
-                
+
                 // --- Filled segment ----------------------------------------------------
                 if fillW > 0 {
                     RoundedRectangle(cornerRadius: h/2, style: .continuous)
@@ -87,6 +89,12 @@ struct FancyCountdownBar: View {
                 RoundedRectangle(cornerRadius: max(10, h/2), style: .continuous)
                     .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
             )
+            // 🔔 pulse glow over the bar (brief)
+            .overlay(
+                RoundedRectangle(cornerRadius: max(10, h/2), style: .continuous)
+                    .stroke(Color.orange.opacity(pulse ? 0.8 : 0.0), lineWidth: pulse ? 3 : 0)
+                    .animation(.easeOut(duration: 0.45), value: pulse)
+            )
             .shadow(color: .black.opacity(0.06), radius: 4, y: 1)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(Text("Time remaining"))
@@ -95,9 +103,9 @@ struct FancyCountdownBar: View {
         // Keeps enough room for the drop shadows and sheen
         .frame(height: height + 10)
     }
-    
+
     // MARK: - Helpers
-    
+
     /// Stronger green when > 50%, shift to yellow → red near zero.
     private func gradientColors(for fraction: CGFloat) -> [Color] {
         switch fraction {
@@ -143,7 +151,7 @@ private struct Spark: View {
 private struct TicksView: Shape {
     let total: Int
     let step: Int
-    
+
     func path(in rect: CGRect) -> Path {
         var p = Path()
         guard total > 0, step > 0 else { return p }

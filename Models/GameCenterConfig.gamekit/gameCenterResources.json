@@ -1,0 +1,22 @@
+{
+  "meta" : {
+    "version" : "2024-11-15"
+  },
+  "resources" : {
+    "challengeDefaultImages" : {
+      "mtp" : {
+        "localID" : "mtp",
+        "url" : "ChallengeImage-mtp.png"
+      }
+    },
+    "challenges" : [
+      {
+        "archived" : false,
+        "challengeType" : "LEADERBOARD",
+        "referenceName" : "multiplayerstart",
+        "repeatable" : true,
+        "vendorIdentifier" : "mtp"
+      }
+    ]
+  }
+}
